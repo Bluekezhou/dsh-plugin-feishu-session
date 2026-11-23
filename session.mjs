@@ -1,0 +1,110 @@
+import { randomUUID } from 'node:crypto'
+
+const isMain = agent => agent?.session?.header && agent.session.header.origin !== 'subagent' && !(agent.session.header.delegationDepth > 0)
+
+const sourceLabel = '【来自飞书】'
+const rejected = (code, message) => Object.assign(new Error(message), { code })
+const imageFailure = () => rejected('IMAGE_ADMISSION_FAILED', '图片格式、大小不受支持，或附件服务暂不可用。')
+const routeMatches = (a,b) => a?.provider === b?.provider && a?.model === b?.model
+
+async function imageContent(ctx, agent, parts, checkCurrent) {
+  const images = []
+  for (const p of parts) {
+    if (p?.type === 'text' && typeof p.text === 'string') continue
+    if (p?.type !== 'image' || !Buffer.isBuffer(p.bytes) || !p.bytes.length || !ctx.attachments.imageLimits.mediaTypes.includes(p.mediaType)) throw imageFailure()
+    images.push({data:p.bytes, mediaType:p.mediaType})
+  }
+  const current = agent.model.current()
+  if (current) {
+    const info = await ctx.llm.resolveModelInfo(current.provider,current.model)
+    checkCurrent()
+    if (info.inputModalities !== undefined && !info.inputModalities.includes('image')) throw rejected('IMAGE_MODEL_UNSUPPORTED','当前模型不支持图片输入。')
+  }
+  checkCurrent()
+  if (!routeMatches(current,agent.model.current())) throw imageFailure()
+  // This is the binary batch API underlying DSH prompt admission. It validates
+  // all rasters and batch limits, then returns normalized immutable refs in order.
+  let refs
+  try { refs = await ctx.attachments.saveImages(images) } catch { throw imageFailure() }
+  checkCurrent()
+  if (refs.length !== images.length || !routeMatches(current,agent.model.current())) throw imageFailure()
+  let i = 0
+  return parts.map(p => p.type === 'image' ? {type:'image',attachment:refs[i++]} : {type:'text',text:p.text})
+}
+
+export function createSessions(ctx) {
+  const pending = new Set()
+  let closed = false
+  ctx.effect(() => () => {
+    closed = true
+    for (const stop of pending) stop()
+  })
+  return {
+    list() {
+      const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
+      return ctx.agents.list().filter(agent => isMain(agent) && !archived.has(agent.id))
+        .map(agent => ({ id: agent.id, title: ctx.sessionTitle.get(agent.session)?.title || agent.id }))
+    },
+    get imageLimits() { return ctx.attachments?.imageLimits },
+    async ask(id, input, isCurrent = () => true) {
+      const agent = ctx.agents.get(id)
+      const checkCurrent = () => {
+        if (closed || !isMain(agent) || ctx.agents.get(id) !== agent || ctx.workspaceRegistry.archivedSessionIds.includes(id) || isCurrent() !== true) {
+          throw rejected('SESSION_UNAVAILABLE','会话不可用或飞书绑定已失效。')
+        }
+      }
+      checkCurrent()
+      const parts = typeof input === 'string' ? [{type:'text',text:input}] : input
+      if (!Array.isArray(parts) || !parts.length) throw new Error('不能发送空消息。')
+      const hasImage = parts.some(p => p?.type === 'image')
+      if (!hasImage && (!parts.every(p => p?.type === 'text' && typeof p.text === 'string') || !parts.some(p => p.text.trim()))) throw new Error('不能发送空消息。')
+      const content = hasImage ? await imageContent(ctx, agent, parts, checkCurrent) : parts.map(p => ({type:'text',text:p.text}))
+      checkCurrent()
+      if (content[0].type === 'text') content[0].text = `${sourceLabel}\n\n${content[0].text}`
+      else content.unshift({type:'text',text:sourceLabel})
+      const message = { role: 'user', id: randomUUID(), source: { kind: 'user' }, content }
+      let turn, admitted = false, reply = ''
+      const cleanup = []
+      try {
+        return await new Promise((resolve, reject) => {
+          const fail = reason => reject(new Error(reason))
+          const stop = () => fail('会话桥已停止。')
+          pending.add(stop)
+          cleanup.push(() => pending.delete(stop))
+          const timer = setTimeout(() => fail('等待 DSH 回复超时；原消息可能仍在处理。'), 15 * 60_000)
+          timer.unref()
+          cleanup.push(() => clearTimeout(timer))
+          const on = (event, fn) => cleanup.push(ctx.on(event, fn))
+          on('agent/disposed', e => { if (e.agent === agent) fail('目标会话已关闭。') })
+          on('agent/inbox/discarded', e => { if (e.agent === agent && e.message.id === message.id) fail('消息已从队列移除。') })
+          on('agent/inbox/claimed', e => { if (e.agent === agent && e.message.id === message.id) turn = e.turn })
+          on('session/event', (session, { type, data }) => {
+            if (session !== agent.session || turn === undefined) return
+            // A claim can be rejected or rewritten before the model sees it.
+            if (type === 'user/message') {
+              if (data.id === message.id) admitted = true
+              else if (data.source.kind === 'user') fail('同一轮混入另一条用户消息，无法确定回复归属。')
+              return
+            }
+            if (data.turn !== turn) return
+            if (type === 'step/start') reply = ''
+            if (type === 'assistant/message' && admitted) {
+              const blocks = data.message.content
+              reply = data.interrupted || blocks.some(b => b.type === 'tool-call') ? '' : blocks.filter(b => b.type === 'text').map(b => b.text).join('')
+            }
+            if (type === 'turn/end') {
+              if (data.reason.kind !== 'completed') fail(`DSH 本轮未正常完成：${data.reason.kind}`)
+              else if (!admitted || !reply.trim()) fail('本轮没有可确认的最终文本回复。')
+              else resolve(reply)
+            }
+          })
+          // Exactly one next-turn message is claimed per new turn. Never steer
+          // into an already-running turn or use whenIdle() as a reply receipt.
+          agent.followup(message)
+        })
+      } finally {
+        for (const dispose of cleanup.reverse()) dispose()
+      }
+    },
+  }
+}

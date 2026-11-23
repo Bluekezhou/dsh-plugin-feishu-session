@@ -1,0 +1,115 @@
+import * as Lark from '@larksuiteoapi/node-sdk';
+import { startBridge } from './bridge.mjs';
+import { createImageFetcher, imageRequestContext } from './image-download.mjs';
+
+const types = ['im.message.receive_v1', 'card.action.trigger', 'application.bot.menu_v6'];
+// SDK errors can include Axios request configs (Authorization headers and appSecret).
+const noop = () => {};
+const silent = { fatal: noop, error: noop, warn: noop, info: noop, debug: noop, trace: noop };
+
+// Gate the actual HTTP dispatch as well as the caller: SDK.reply obtains its
+// tenant token asynchronously, and revocation can happen during that await.
+function guardedHttp(base, active, signal) {
+  function request(config) {
+    if (!active()) return Promise.reject(new Error('binding revoked'));
+    const resourceSignal = config.responseType === 'stream' && imageRequestContext.getStore();
+    if (resourceSignal?.aborted) return Promise.reject(new Error('resource download cancelled'));
+    return base.request({ ...config, signal: resourceSignal || signal, timeout: config.timeout || 30000,
+      ...(resourceSignal ? {maxRedirects:0} : {}) });
+  }
+  const http = { request };
+  for (const method of ['get', 'delete', 'head', 'options']) http[method] = (url, config) => request({ ...config, url, method });
+  for (const method of ['post', 'put', 'patch']) http[method] = (url, data, config) => request({ ...config, url, method, data });
+  return http;
+}
+
+// Keep PATCH separate from reply: it targets the *bot's* message ID from the
+// reply receipt, not the user's message that triggered the session picker.
+export function createMessageWriter(currentClient) {
+  const validId = id => typeof id === 'string' && /^om_[\w-]+$/.test(id);
+  return {
+    async reply(messageId, part, uuid) {
+      const client = currentClient();
+      if (!client) return;
+      const text = typeof part === 'string';
+      const result = await client.im.message.reply({ path: { message_id: messageId }, data: {
+        msg_type: text ? 'text' : 'interactive', content: JSON.stringify(text ? { text: part } : part), uuid,
+      } });
+      if (result?.code !== 0) throw new Error('飞书回复失败');
+      // Redeliveries or incomplete receipts are not permission to PATCH another ID.
+      return validId(result.data?.message_id) ? result.data.message_id : undefined;
+    },
+    async sendCard(openId,card,uuid) {
+      const client=currentClient(); if (!client) throw Error('飞书绑定已停用');
+      const result=await client.im.message.create({params:{receive_id_type:'open_id'},data:{receive_id:openId,msg_type:'interactive',content:JSON.stringify(card),uuid}});
+      if (result?.code!==0 || !validId(result.data?.message_id) || !/^oc_[\w-]+$/.test(result.data?.chat_id??'')) throw Error('飞书菜单卡片发送失败');
+      return {id:result.data.message_id,chat:result.data.chat_id};
+    },
+    async patch(messageId, card) {
+      const client = currentClient();
+      if (!client) throw new Error('飞书绑定已停用');
+      if (!validId(messageId) || card?.config?.update_multi !== true) throw new Error('缺少可更新的飞书卡片');
+      const result = await client.im.message.patch({
+        path: { message_id: messageId }, data: { content: JSON.stringify(card) },
+      });
+      if (result?.code !== 0) throw new Error('飞书卡片更新失败');
+    },
+  };
+}
+
+/** A private SDK client, WebSocket, abort signal, and in-memory token cache per binding. */
+export function startBoundBridge({ sessions, binding, isCurrent, logger = console }, { sdk = Lark } = {}) {
+  const { appId, appSecret, openId } = binding ?? {};
+  if (typeof appId !== 'string' || !/^cli_[\w-]{1,64}$/.test(appId) ||
+      typeof appSecret !== 'string' || !appSecret.trim() || typeof isCurrent !== 'function') throw new TypeError('飞书绑定参数无效');
+  const abort = new AbortController();
+  let ws, dispatcher, client, state = 'starting';
+  function active() {
+    try { return !abort.signal.aborted && isCurrent() === true; } catch { return false; }
+  }
+  function stop() {
+    if (abort.signal.aborted) return;
+    abort.abort();
+    dispatcher?.unregister(...types);
+    ws?.close({ force: true });
+    ws = dispatcher = client = undefined;
+  }
+  function fail() {
+    if (state === 'failed' || abort.signal.aborted) return;
+    state = 'failed';
+    if (active()) logger.warn?.('飞书连接失败，请检查应用凭据及长连接配置');
+    stop();
+  }
+  const transport = {
+    start(receive) {
+      // The owner may publish the new binding immediately after this synchronous call.
+      queueMicrotask(() => {
+        if (!active()) { stop(); return; }
+        // WSClient.start silently returns instead of reporting a noncanonical app ID.
+        if (!/^cli_[0-9a-fA-F]{16}$/.test(appId)) { fail(); return; }
+        try {
+          const cache = new sdk.DefaultCache();
+          const common = { appId, appSecret, logger: silent, httpInstance: guardedHttp(sdk.defaultHttpInstance, active, abort.signal) };
+          client = new sdk.Client({ ...common, cache });
+          dispatcher = new sdk.EventDispatcher({ cache, logger: silent }).register(Object.fromEntries(types.map(type => [type, data => {
+            if (!active() || data?.app_id !== appId) return;
+            receive({ header: { event_type: type, event_id: data.event_id }, event: data });
+            // The SDK can acknowledge immediately; asks and replies run off this callback.
+          }])));
+          ws = new sdk.WSClient({ ...common, autoReconnect: true, handshakeTimeoutMs: 15000,
+            onReady: () => { if (!active()) stop(); else state = 'connected'; },
+            onReconnecting: () => { if (!active()) stop(); else state = 'reconnecting'; },
+            onReconnected: () => { if (!active()) stop(); else state = 'connected'; },
+            onError: fail,
+          });
+          Promise.resolve(ws.start({ eventDispatcher: dispatcher })).catch(fail);
+        } catch { fail(); }
+      });
+    },
+    fetchImage: createImageFetcher(() => active() ? client : undefined, {signal:abort.signal}),
+    ...createMessageWriter(() => active() ? client : undefined),
+    stop,
+  };
+  const bridge = startBridge({ sessions, allowedOpenId: openId, isCurrent: active, logger }, { transport });
+  return { stop: bridge.stop, status: () => state === 'failed' ? state : abort.signal.aborted ? 'stopped' : state };
+}

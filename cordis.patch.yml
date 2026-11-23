@@ -1,0 +1,4 @@
+- insert:
+    - id: feishu-session
+      name: '@local/dsh-plugin-feishu-session'
+      config: {}

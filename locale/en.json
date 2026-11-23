@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Feishu sessions",
+    "description": "Authorize a bot in Settings → DSH Feishu sessions by scanning or reusing a linked remote sign-in account. No remote password required. Message the bot privately. If no session is selected, it shows a session picker automatically."
+  }
+}
