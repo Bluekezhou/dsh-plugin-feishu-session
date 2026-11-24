@@ -26,5 +26,9 @@ export function supervise({ load, start, sessions, interval = 1000, report = () 
     }
   }
   refresh(); const timer = setInterval(refresh, interval); timer.unref()
-  return { refresh, stop() { stopped = true; clearInterval(timer); stopCurrent() } }
+  async function sendOwnerText(text, uuid) {
+    if (!running?.handle?.sendOwnerText || !matches(current(), running.binding)) throw Error('飞书绑定不可用')
+    await running.handle.sendOwnerText(text, uuid)
+  }
+  return { refresh, sendOwnerText, stop() { stopped = true; clearInterval(timer); stopCurrent() } }
 }

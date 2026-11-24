@@ -4,6 +4,10 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { inboundContent, withImages, imageErrorText } from './inbound-content.mjs';
 import { createLiveCards } from './live-cards.mjs';
+import { createPermissionCards } from './permission-cards.mjs';
+import { createProgressCards } from './progress-cards.mjs';
+import { createDecisionSync } from './decision-sync.mjs';
+import { createTaskCards } from './task-cards.mjs';
 
 const messageType = 'im.message.receive_v1', actionType = 'card.action.trigger';
 const hint = '请点击选择会话，然后重新发送消息；本条不会转发。';
@@ -16,11 +20,23 @@ function decode(line, allowed) {
     const { header, event } = typeof line === 'string' ? JSON.parse(line) : line;
     if (header?.event_type === 'application.bot.menu_v6') {
       const user=event.operator?.operator_id?.open_id, eventId=header.event_id || event.uuid;
-      if (!allowed.has(user) || event.event_key!=='dsh_switch_session' || typeof eventId!=='string' || !eventId) return;
-      return {kind:'menu',user,id:`menu:${eventId}`};
+      if (!allowed.has(user) || !['dsh_switch_session','dsh_session_permissions'].includes(event.event_key) || typeof eventId!=='string' || !eventId) return;
+      return {kind:event.event_key==='dsh_session_permissions'?'permission-menu':'menu',user,id:`menu:${eventId}`};
     }
     if (header?.event_type === actionType) {
       const user = event.operator?.open_id, chat = event.context?.open_chat_id, replyTo = event.context?.open_message_id;
+      if (typeof event.action?.value?.dshTask === 'string') {
+        if (!allowed.has(user) || event.host !== 'im_message' || event.action.tag !== 'button' || !chat || !replyTo || !header.event_id) return;
+        return {kind:'task-action',id:`a:${header.event_id}`,chat,replyTo,user,token:event.action.value.dshTask,action:event.action};
+      }
+      if (typeof event.action?.value?.dshPermission === 'string') {
+        if (!allowed.has(user) || event.host !== 'im_message' || event.action.tag !== 'button' || !chat || !replyTo || !header.event_id) return;
+        return {kind:'permission-action',id:`a:${header.event_id}`,chat,replyTo,user,token:event.action.value.dshPermission};
+      }
+      if (typeof event.action?.value?.dshDecision === 'string') {
+        if (!allowed.has(user) || event.host !== 'im_message' || !chat || !replyTo || !header.event_id) return;
+        return {kind:'decision', id:`a:${header.event_id}`,chat,replyTo,user,token:event.action.value.dshDecision,action:event.action};
+      }
       const token = event.action?.value?.dshSession;
       if (!allowed.has(user) || event.host !== 'im_message' || !chat || !replyTo || !header.event_id || typeof token !== 'string') return;
       return { kind: 'action', id: `a:${header.event_id}`, chat, replyTo, user, token };
@@ -53,7 +69,13 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
     .filter(id => typeof id === 'string' && /^ou_[\w-]+$/.test(id)));
   if (!allowed.size) throw new TypeError('allowedOpenId 需要有效的 ou_ 开头的 open_id');
   if (typeof sessions?.list !== 'function' || typeof sessions?.ask !== 'function') throw new TypeError('缺少会话适配器');
-  const chosen = new Map(), menus = new Map(), routes = new Map(), asks = new Map();
+  // Identity changes even on A → B → A. Live cards and legacy menus both
+  // mutate this map, including archive removal and failed-card rollback.
+  const epochs = new Map();
+  const chosen = new class extends Map {
+    set(chat,id) { if (this.get(chat) !== id) epochs.set(chat, Symbol()); return super.set(chat,id); }
+    delete(chat) { epochs.delete(chat); return super.delete(chat); }
+  }(), menus = new Map(), routes = new Map(), asks = new Map();
   const pending = new Map(), recent = new Set(), children = new Set();
   const groups = process.platform !== 'win32';
   let stopped = false, restart, lines, failures = 0;
@@ -72,6 +94,11 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
   }
   const privateChats = new Map();
   const live = typeof transport?.patch === 'function' ? createLiveCards({sessions,transport,chosen,active,serialize:(chat,fn)=>serialize(privateChats.get(chat) || chat,fn),warn}) : null;
+
+  const tasks = transport?.patchReceipt && transport.replyReceipt ? createTaskCards(transport,warn) : null;
+  const permissions = sessions.permissions && live && transport.sendCard ? createPermissionCards({host:sessions.permissions,transport,chosen,privateChats,active,serialize,warn}) : null;
+  const progress = sessions.progress && live && transport.sendCard ? createProgressCards({host:sessions.progress,transport,active,warn,isSelected:(chat,id)=>chosen.get(chat)===id}) : null;
+  const decisions = sessions.decisions && live && transport.sendCard ? createDecisionSync({sessions,transport,chosen,privateChats,active,serialize,warn}) : null;
 
   // npm's lark-cli may wrap the native binary in a Node process; stop both.
   function kill(p, signal) {
@@ -111,6 +138,15 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
 
   async function route(msg) {
     if (!active()) return {};
+    if (msg.kind==='permission-menu') {
+      const known=[...privateChats].find(([,u])=>u===msg.user)?.[0];
+      const chat=await permissions?.open({...msg,chat:known});
+      if (chat && active()) privateChats.set(chat,msg.user);
+      return {};
+    }
+    if (msg.kind==='task-action') { tasks?.act(msg); return {}; }
+    if (msg.kind==='permission-action') { await permissions?.act(msg); return {}; }
+    if (msg.kind==='decision') return {value:await decisions?.act(msg)};
     if (msg.kind==='menu') {
       if (!live || !transport.sendCard) return {};
       const known = [...privateChats].find(([,u])=>u===msg.user)?.[0];
@@ -121,7 +157,7 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
     if (msg.kind==='message') privateChats.set(msg.chat,msg.user);
     if (msg.notice) return { value:msg.notice };
     if (msg.kind === 'action') {
-      if (live) { await live.act(msg); return {}; }
+      if (live) { await live.act(msg); permissions?.selectionChanged(msg.chat); decisions?.selectionChanged(msg.chat); progress?.select(msg.chat,privateChats.get(msg.chat),chosen.get(msg.chat)); return {}; }
       const state = menus.get(msg.chat);
       if (!state || state.user !== msg.user) return {};
       const entry = state.tokens.get(msg.token);
@@ -157,9 +193,20 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
     }
     if (!id || !active()) return {};
     // Capture destination at receipt; serialize prompts per session, not menu controls.
+    const epoch = epochs.get(msg.chat);
+    const selected = () => active() && privateChats.get(msg.chat) === msg.user && chosen.get(msg.chat) === id && epochs.get(msg.chat) === epoch;
+    const replyTo = msg.replyTo, sourceId = msg.id;
+    const ask = sessions.askInbound && transport?.replyReceipt ? (id, input) => sessions.askInbound(id, input, selected, async (text, current) => {
+      let index = 0;
+      for (const part of chunks(text)) {
+        if (!current()) return;
+        const uuid = createHash('sha256').update(`${sourceId}:memory:${index++}`).digest('hex').slice(0,48);
+        await transport.replyReceipt(replyTo, part, uuid, current);
+      }
+    }, epoch, tasks && ((card,callback,current,release)=>tasks.open({chat:msg.chat,user:msg.user,replyTo},current,card,callback,release))) : sessions.ask.bind(sessions);
     const value = (asks.get(id) ?? Promise.resolve()).then(() => !active() ? undefined : msg.parts
-      ? withImages({msg,id,sessions,transport,active}).catch(imageErrorText)
-      : sessions.ask(id, msg.text))
+      ? withImages({msg,id,sessions,transport,active,ask}).catch(imageErrorText)
+      : ask(id, msg.text))
       .then(text => typeof text === 'string' && text.trim() ? text : '会话没有返回文本。')
       .catch(() => { warn('飞书：会话请求失败'); return '会话请求失败，请稍后重试。'; });
     asks.set(id, value);
@@ -233,7 +280,7 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
   } else connect();
   return { stop() {
     if (stopped) return;
-    stopped = true; live?.stop(); clearTimeout(restart); lines?.close(); transport?.stop();
+    stopped = true; tasks?.stop(); permissions?.stop(); progress?.stop(); decisions?.stop(); live?.stop(); clearTimeout(restart); lines?.close(); transport?.stop();
     for (const child of children) {
       kill(child, 'SIGTERM');
       const force = setTimeout(() => { if (children.has(child)) kill(child, 'SIGKILL'); }, 1500);

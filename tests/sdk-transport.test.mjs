@@ -8,7 +8,7 @@ const appId = 'cli_1234567890abcdef', user = 'ou_owner';
 const deferred = () => { let resolve; const promise = new Promise(r => resolve = r); return { resolve, promise }; };
 
 // Use the real 1.77.0 dispatcher, REST client and token manager. Replace only WS and HTTP I/O.
-function setup(t, { ask = () => '已处理', requestToken, handshake } = {}) {
+function setup(t, { ask = () => '已处理', askInbound, requestToken, handshake } = {}) {
   let dispatcher, closes = 0, current = true, starts = 0;
   const asks = [], replies = [], patches = [], tokenCalls = [], warnings = [];
   const sdk = { ...Lark, WSClient: class {
@@ -30,7 +30,7 @@ function setup(t, { ask = () => '已处理', requestToken, handshake } = {}) {
     replies.push(req); return {code:0,data:{message_id:req.data.msg_type === 'interactive' ? 'om_card' : 'om_answer'}};
   } } };
   const bridge = startBoundBridge({ binding: { appId, appSecret: 'fixture-secret', openId: user },
-    isCurrent: () => current, sessions: { list: () => [{ id: 's1', title: '项目' }], ask: (...args) => { asks.push(args); return ask(...args); } }, logger: { warn: msg => warnings.push(msg) },
+    isCurrent: () => current, sessions: { askInbound, list: () => [{ id: 's1', title: '项目' }], ask: (...args) => { asks.push(args); return ask(...args); } }, logger: { warn: msg => warnings.push(msg) },
   }, { sdk });
   t.after(() => bridge.stop());
   function invoke(type, id, event, app = appId) {
@@ -116,6 +116,33 @@ test('revocation blocks new events, queued asks and completed-but-unsent answers
   await h.select(); await h.send('first', 'one'); await h.send('queued', 'two');
   h.revoke(); turn.resolve('late'); await tick(); await h.send('late', '你好');
   assert.deepEqual(h.asks, [['s1', 'one']]); assert.equal(h.replies.length, 1); assert.equal(h.patches.length, 1);
+});
+
+test('memory receipt rechecks selection at actual HTTP dispatch, not just before the SDK call', async t => {
+  let send;
+  const h = setup(t, { askInbound(_, input, selected, reply) { send = reply; return '普通回复'; } });
+  await tick(); await h.select(); await h.send('request','记住');
+  let authorized = true;
+  const delayed = send('private receipt', () => authorized);
+  authorized = false; // SDK has not dispatched its HTTP request yet
+  await assert.rejects(delayed);
+  assert.equal(h.replies.length, 2);
+  await send('allowed receipt', () => true);
+  assert.match(h.replies.at(-1).url, /om_request\/reply$/);
+  assert.notEqual(h.replies.at(-1).data.uuid, h.replies[1].data.uuid);
+});
+
+test('real SDK task transport replies to origin and blocks a queued PATCH when its capability closes', async t => {
+  let open;
+  const h=setup(t,{askInbound(_,input,selected,reply,epoch,create){open=(c,cb)=>create(c,cb,selected,()=>{});return '普通回复';}});
+  await tick();await h.select();await h.send('request','开始');
+  const card={id:'task',version:1,text:'请选择',options:[{label:'继续',value:'yes'}]};
+  const channel=await open(card,async()=>true);
+  assert.equal(h.replies.at(-1).data.msg_type,'interactive');assert.match(h.replies.at(-1).url,/om_request\/reply$/);
+  await channel.update({...card,version:2},async()=>true);const patches=h.patches.length;
+  assert.equal(JSON.parse(h.patches.at(-1).data.content).schema,'2.0');
+  const late=channel.update({...card,version:3},async()=>true);await Promise.resolve();channel.close();
+  await assert.rejects(late);assert.equal(h.patches.length,patches);
 });
 
 test('revoking during SDK token exchange blocks reply at the HTTP boundary', async t => {

@@ -33,10 +33,14 @@ async function imageContent(ctx, agent, parts, checkCurrent) {
 }
 
 export function createSessions(ctx) {
-  const pending = new Set()
-  let closed = false
+  const pending = new Set(), receipts = new Map(), taskChannels = new Map()
+  const disposed = new WeakSet()
+  let watchDisposals, closed = false
   ctx.effect(() => () => {
     closed = true
+    watchDisposals?.()
+    receipts.clear()
+    taskChannels.clear()
     for (const stop of pending) stop()
   })
   return {
@@ -46,10 +50,31 @@ export function createSessions(ctx) {
         .map(agent => ({ id: agent.id, title: ctx.sessionTitle.get(agent.session)?.title || agent.id }))
     },
     get imageLimits() { return ctx.attachments?.imageLimits },
-    async ask(id, input, isCurrent = () => true) {
+    inboundChannel(session,id) {
+      const receipt=taskChannels.get(id) ?? receipts.get(id);
+      return receipt && receipt.session===session && receipt.current() ? receipt.epoch : undefined
+    },
+    async replyToInbound(session, id, text) {
+      const receipt = receipts.get(id)
+      if (!receipt || receipt.session !== session || typeof text !== 'string' || !text.trim()) return
+      const reply = receipt.reply
+      receipt.reply = undefined // text and task are independent one-shot admissions
+      if (reply && receipt.current()) await reply(text, receipt.current)
+    },
+    async taskToInbound(session,id,card,callback) {
+      const receipt = receipts.get(id)
+      if (!receipt || receipt.session !== session || !receipt.current() || !receipt.task) throw Error('缺少有效的飞书任务收据。')
+      const open = receipt.task
+      receipt.task = undefined // reserve before I/O; unknown create effects are not retried
+      taskChannels.set(id,receipt) // active cards outlive the bounded admission cache
+      const release = () => taskChannels.delete(id)
+      try { return await open(card,callback,receipt.current,release) } catch (e) { release(); throw e }
+    },
+    askInbound(id, input, current, reply, epoch, task) { return this.ask(id, input, current, reply, epoch, task) },
+    async ask(id, input, isCurrent = () => true, replyReceipt, epoch, task) {
       const agent = ctx.agents.get(id)
       const checkCurrent = () => {
-        if (closed || !isMain(agent) || ctx.agents.get(id) !== agent || ctx.workspaceRegistry.archivedSessionIds.includes(id) || isCurrent() !== true) {
+        if (closed || disposed.has(agent) || !isMain(agent) || ctx.agents.get(id) !== agent || ctx.workspaceRegistry.archivedSessionIds.includes(id) || isCurrent() !== true) {
           throw rejected('SESSION_UNAVAILABLE','会话不可用或飞书绑定已失效。')
         }
       }
@@ -82,8 +107,17 @@ export function createSessions(ctx) {
             if (session !== agent.session || turn === undefined) return
             // A claim can be rejected or rewritten before the model sees it.
             if (type === 'user/message') {
-              if (data.id === message.id) admitted = true
-              else if (data.source.kind === 'user') fail('同一轮混入另一条用户消息，无法确定回复归属。')
+              if (data.id === message.id && !admitted) {
+                admitted = true
+                if (typeof replyReceipt === 'function' && data.source?.kind === 'user') {
+                  const current = () => { try { checkCurrent(); return agent.session === session } catch { return false } }
+                  if (current()) {
+                    watchDisposals ??= ctx.on('agent/disposed', ({agent}) => { if (agent) disposed.add(agent) })
+                    receipts.set(message.id, { session, current, epoch, reply: replyReceipt, task })
+                    if (receipts.size > 1024) receipts.delete(receipts.keys().next().value)
+                  }
+                }
+              } else if (data.id !== message.id && data.source.kind === 'user') fail('同一轮混入另一条用户消息，无法确定回复归属。')
               return
             }
             if (data.turn !== turn) return

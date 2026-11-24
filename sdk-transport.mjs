@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { startBridge } from './bridge.mjs';
 import { createImageFetcher, imageRequestContext } from './image-download.mjs';
 
+const receiptGate = new AsyncLocalStorage();
 const types = ['im.message.receive_v1', 'card.action.trigger', 'application.bot.menu_v6'];
 // SDK errors can include Axios request configs (Authorization headers and appSecret).
 const noop = () => {};
@@ -11,7 +13,7 @@ const silent = { fatal: noop, error: noop, warn: noop, info: noop, debug: noop, 
 // tenant token asynchronously, and revocation can happen during that await.
 function guardedHttp(base, active, signal) {
   function request(config) {
-    if (!active()) return Promise.reject(new Error('binding revoked'));
+    if (!active() || receiptGate.getStore()?.() === false) return Promise.reject(new Error('binding or session revoked'));
     const resourceSignal = config.responseType === 'stream' && imageRequestContext.getStore();
     if (resourceSignal?.aborted) return Promise.reject(new Error('resource download cancelled'));
     return base.request({ ...config, signal: resourceSignal || signal, timeout: config.timeout || 30000,
@@ -108,8 +110,27 @@ export function startBoundBridge({ sessions, binding, isCurrent, logger = consol
     },
     fetchImage: createImageFetcher(() => active() ? client : undefined, {signal:abort.signal}),
     ...createMessageWriter(() => active() ? client : undefined),
+    replyReceipt(id, part, uuid, current) {
+      return receiptGate.run(current, () => current() ? transport.reply(id, part, uuid) : undefined);
+    },
+    patchReceipt(id, card, current) {
+      return receiptGate.run(current, () => current() ? transport.patch(id,card) : Promise.reject(Error('任务卡已失效')));
+    },
     stop,
   };
   const bridge = startBridge({ sessions, allowedOpenId: openId, isCurrent: active, logger }, { transport });
-  return { stop: bridge.stop, status: () => state === 'failed' ? state : abort.signal.aborted ? 'stopped' : state };
+  // Consumers can send plain text only to the verified owner. No credentials,
+  // arbitrary recipient, general SDK handle, or raw SDK error crosses the boundary.
+  async function sendOwnerText(text, uuid) {
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 12000 ||
+        typeof uuid !== 'string' || !/^[a-zA-Z0-9_-]{1,50}$/.test(uuid)) throw Error('飞书通知参数无效');
+    if (!active() || !client) throw Error('飞书绑定不可用');
+    try {
+      const result = await client.im.message.create({params:{receive_id_type:'open_id'},data:{
+        receive_id:openId, msg_type:'text', content:JSON.stringify({text}), uuid,
+      }});
+      if (result?.code !== 0 || !/^om_[\w-]+$/.test(result.data?.message_id ?? '')) throw Error();
+    } catch { throw Error('飞书通知未确认送达'); }
+  }
+  return { sendOwnerText, stop: bridge.stop, status: () => state === 'failed' ? state : abort.signal.aborted ? 'stopped' : state };
 }

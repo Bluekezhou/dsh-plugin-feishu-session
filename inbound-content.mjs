@@ -45,7 +45,7 @@ const reasons = {
 };
 export function imageErrorText(e) { return Object.hasOwn(reasons,e?.code) ? reasons[e.code] : '图片处理失败，请检查会话状态后重试。'; }
 const MiB=1024*1024;
-export async function withImages({msg,id,sessions,transport,active}) {
+export async function withImages({msg,id,sessions,transport,active,ask = sessions.ask.bind(sessions)}) {
   if (!transport?.fetchImage) return '当前连接不支持图片下载，请使用扫码绑定的飞书机器人。';
   const limits=sessions.imageLimits || {}, maxCount=Math.min(4,limits.maxImagesPerMessage??4), maxEach=Math.min(8*MiB,limits.maxImageBytes??8*MiB);
   let remaining=Math.min(20*MiB,limits.maxMessageImageBytes??20*MiB);
@@ -62,5 +62,5 @@ export async function withImages({msg,id,sessions,transport,active}) {
     if (data.bytes.length>remaining || data.bytes.length>maxEach) return reasons.IMAGE_TOO_LARGE;
     remaining-=data.bytes.length; cache.set(k,data); resolved.push({type:'image',bytes:data.bytes,mediaType:data.mediaType});
   }
-  if (active()) return sessions.ask(id,resolved,active);
+  if (active()) return ask(id,resolved,active);
 }

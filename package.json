@@ -2,6 +2,7 @@
   "name": "@local/dsh-plugin-feishu-session",
   "version": "0.1.0",
   "private": true,
+  "engines": { "dsh": "0.2.2-rc.5" },
   "type": "module",
   "description": "Bind a private Feishu bot chat to DSH sessions using QR enrollment.",
   "exports": {
