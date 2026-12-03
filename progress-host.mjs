@@ -1,12 +1,12 @@
 // Live metadata only. Session events are committed boundaries, not token streams.
 // Never keep event objects: tool args/results, questions, and failure reasons may contain secrets.
-const tracked = new Set(['turn/start','turn/end','step/start','step/end','tool/call','tool/result',
+const tracked = new Set(['user/message','turn/start','turn/end','step/start','step/end','tool/call','tool/result',
   'tool/ptc-dispatch-start','tool/ptc-dispatch','approval/asked','approval/decided'])
 const identifier = name => typeof name === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(name) ? name : undefined
 const endPhase = kind => kind === 'completed' ? 'completed' :
   ['interrupted','aborted','forked'].includes(kind) ? 'interrupted' : 'failed'
 
-export function createProgressHost(ctx) {
+export function createProgressHost(ctx, isFeishuMessage) {
   const observers = new Set()
   let states = new WeakMap(), closed = false
   function eligible(session) {
@@ -19,7 +19,7 @@ export function createProgressHost(ctx) {
   function publish(session, s, phase, tool, endedAt) {
     const old = s.view
     if (old && old.phase === phase && old.tool === tool && old.step === s.step && old.endedAt === endedAt) return
-    s.view = Object.freeze({turn:s.turn, phase, ...(s.step !== undefined && {step:s.step}), ...(tool && {tool}),
+    s.view = Object.freeze({fromFeishu:old?.fromFeishu ?? false, turn:s.turn, phase, ...(s.step !== undefined && {step:s.step}), ...(tool && {tool}),
       startedAt:s.startedAt, ...(endedAt !== undefined && {endedAt})})
     notify(session.id)
   }
@@ -35,6 +35,15 @@ export function createProgressHost(ctx) {
       return
     }
     if (!s || s.view.endedAt !== undefined || (data.turn !== undefined && data.turn !== s.turn)) return
+    if (type === 'user/message') {
+      if (data.source?.kind !== 'user') return
+      const fromFeishu = isFeishuMessage(session, data.id)
+      if (s.view.fromFeishu !== fromFeishu) {
+        s.view = Object.freeze({...s.view, fromFeishu})
+        notify(session.id)
+      }
+      return
+    }
     if (type === 'turn/end') {
       s.calls.clear(); s.approvals.clear()
       publish(session,s,endPhase(data.reason.kind),undefined,time)

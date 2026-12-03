@@ -12,7 +12,7 @@ export function apply(ctx) {
   mountSessionAdmin(ctx)
   const sessions = createSessions(ctx)
   sessions.decisions = createDecisionHost(ctx)
-  sessions.progress = createProgressHost(ctx)
+  sessions.progress = createProgressHost(ctx, sessions.isFeishuMessage)
   sessions.permissions = createPermissionHost(ctx)
   ctx.effect(() => {
     const supervisor = supervise({load: resolveSessionBinding, start: startBoundBridge, sessions, report: message => console.warn('[dsh-feishu-session]', message)})

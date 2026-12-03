@@ -47,6 +47,7 @@ export function createProgressCards({host,transport,active,warn,isSelected=()=>t
   function update(route,state) {
     const r=route.card;
     if(!state){if(r && !terminal(r.state))detach(r);return;}
+    if(!state.fromFeishu){if(r && r.state.turn===state.turn)discard(r);return;}
     if(r && r.state.turn===state.turn){
       r.state=state;
       if(terminal(state) && !r.attempted)return discard(r);

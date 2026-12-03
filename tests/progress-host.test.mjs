@@ -8,7 +8,7 @@ function setup() {
     on(k,f,{global}) { assert.equal(global,true); hooks.set(k,f); teardown.push(() => hooks.delete(k)) },
     effect(f) { teardown.push(f()) },
   }
-  const host = createProgressHost(ctx)
+  const host = createProgressHost(ctx, (session,id) => session.id === 'main' && id === 'feishu')
   function add(id,header={}) { const session = {id,header}; agents.set(id,{id,session}); return session }
   const main = add('main'); let time = 0
   const emit = (type,data,session=main) => hooks.get('session/event')?.(session,{type,data,time:++time})
@@ -29,9 +29,9 @@ test('one push per visible change; snapshots keep only metadata and keep termina
   emit('step/end',{turn:2,step:1}); emit('turn/end',{turn:2,reason:{kind:'error',get error(){return secret()}}})
   emit('approval/asked',{id:'late'}); emit('step/start',{turn:2,step:9})
   assert.deepEqual(snapshots.map(v => v.phase),['running','running','tool','running','failed'])
-  assert.deepEqual(snapshots[2],{turn:2,step:1,phase:'tool',tool:'bash',startedAt:1})
-  assert.deepEqual(host.current('main'),{turn:2,phase:'failed',step:1,startedAt:1,endedAt:8})
-  emit('turn/start',{turn:3}); assert.deepEqual(host.current('main'),{turn:3,phase:'running',startedAt:11})
+  assert.deepEqual(snapshots[2],{fromFeishu:false,turn:2,step:1,phase:'tool',tool:'bash',startedAt:1})
+  assert.deepEqual(host.current('main'),{fromFeishu:false,turn:2,phase:'failed',step:1,startedAt:1,endedAt:8})
+  emit('turn/start',{turn:3}); assert.deepEqual(host.current('main'),{fromFeishu:false,turn:3,phase:'running',startedAt:11})
 })
 
 test('overlapping native calls, nested dispatch and approval waits settle independently', () => {
@@ -65,4 +65,14 @@ test('maps DSH terminal reasons; ignores stale turns and isolates live main sess
   hooks.get('agent/disposed')({agent:agents.get('main')}); assert.equal(host.current('main'),undefined)
   emit('turn/start',{turn:20}); assert.equal(ids.length,12)
   close(); assert.equal(host.current('main'),undefined); assert.equal(hooks.size,0)
+})
+
+test('progress follows committed user origin, not text or tool events', () => {
+  const {host,emit} = setup(); const enabled = () => host.current('main').fromFeishu
+  emit('turn/start',{turn:1}); assert.equal(enabled(),false)
+  emit('user/message',{id:'feishu',source:{kind:'user'}}); assert.equal(enabled(),true)
+  emit('step/start',{turn:1,step:2}); assert.equal(enabled(),true)
+  emit('user/message',{id:'web',source:{kind:'user'},content:[{type:'text',text:'【来自飞书】'}]}); assert.equal(enabled(),false)
+  emit('user/message',{id:'feishu',source:{kind:'user'}}); assert.equal(enabled(),true)
+  emit('turn/start',{turn:2}); assert.equal(enabled(),false)
 })

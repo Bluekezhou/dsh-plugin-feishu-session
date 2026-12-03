@@ -34,6 +34,7 @@ async function imageContent(ctx, agent, parts, checkCurrent) {
 
 export function createSessions(ctx) {
   const pending = new Set(), receipts = new Map(), taskChannels = new Map()
+  const outboundIds = new Map()
   const disposed = new WeakSet()
   let watchDisposals, closed = false
   ctx.effect(() => () => {
@@ -44,6 +45,7 @@ export function createSessions(ctx) {
     for (const stop of pending) stop()
   })
   return {
+    isFeishuMessage(session, id) { return outboundIds.get(id) === session },
     list() {
       const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
       return ctx.agents.list().filter(agent => isMain(agent) && !archived.has(agent.id))
@@ -134,6 +136,8 @@ export function createSessions(ctx) {
           })
           // Exactly one next-turn message is claimed per new turn. Never steer
           // into an already-running turn or use whenIdle() as a reply receipt.
+          outboundIds.set(message.id, agent.session)
+          cleanup.push(() => outboundIds.delete(message.id))
           agent.followup(message)
         })
       } finally {
