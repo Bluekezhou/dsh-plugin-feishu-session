@@ -59,27 +59,39 @@ export function createMessageWriter(currentClient) {
   };
 }
 
+// The SDK retries a failed first handshake silently, after a random 0-30 s
+// wait and then every 120 s, without calling onError. A bridge that is still
+// not connected shortly after the handshake timeout is torn down so the
+// supervisor starts a fresh client (whose first attempt is immediate).
+const handshakeTimeoutMs = 15000, connectWatchdogMs = 20000;
+
 /** A private SDK client, WebSocket, abort signal, and in-memory token cache per binding. */
 export function startBoundBridge({ sessions, binding, isCurrent, logger = console }, { sdk = Lark } = {}) {
   const { appId, appSecret, openId } = binding ?? {};
   if (typeof appId !== 'string' || !/^cli_[\w-]{1,64}$/.test(appId) ||
       typeof appSecret !== 'string' || !appSecret.trim() || typeof isCurrent !== 'function') throw new TypeError('飞书绑定参数无效');
   const abort = new AbortController();
-  let ws, dispatcher, client, state = 'starting';
+  let ws, dispatcher, client, state = 'starting', watchdog;
   function active() {
     try { return !abort.signal.aborted && isCurrent() === true; } catch { return false; }
+  }
+  function armWatchdog() {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => fail(`飞书长连接 ${connectWatchdogMs / 1000} 秒内未建立，正在重新连接`), connectWatchdogMs);
+    watchdog.unref?.();
   }
   function stop() {
     if (abort.signal.aborted) return;
     abort.abort();
+    clearTimeout(watchdog);
     dispatcher?.unregister(...types);
     ws?.close({ force: true });
     ws = dispatcher = client = undefined;
   }
-  function fail() {
+  function fail(reason = '飞书连接失败，请检查应用凭据及长连接配置') {
     if (state === 'failed' || abort.signal.aborted) return;
     state = 'failed';
-    if (active()) logger.warn?.('飞书连接失败，请检查应用凭据及长连接配置');
+    if (active()) logger.warn?.(reason);
     stop();
   }
   const transport = {
@@ -98,13 +110,14 @@ export function startBoundBridge({ sessions, binding, isCurrent, logger = consol
             receive({ header: { event_type: type, event_id: data.event_id }, event: data });
             // The SDK can acknowledge immediately; asks and replies run off this callback.
           }])));
-          ws = new sdk.WSClient({ ...common, autoReconnect: true, handshakeTimeoutMs: 15000,
-            onReady: () => { if (!active()) stop(); else state = 'connected'; },
-            onReconnecting: () => { if (!active()) stop(); else state = 'reconnecting'; },
-            onReconnected: () => { if (!active()) stop(); else state = 'connected'; },
-            onError: fail,
+          ws = new sdk.WSClient({ ...common, autoReconnect: true, handshakeTimeoutMs,
+            onReady: () => { if (!active()) stop(); else { clearTimeout(watchdog); if (state !== 'connected') logger.info?.('飞书长连接已建立'); state = 'connected' } },
+            onReconnecting: () => { if (!active()) stop(); else { state = 'reconnecting'; logger.warn?.('飞书长连接断开，正在重连'); armWatchdog() } },
+            onReconnected: () => { if (!active()) stop(); else { clearTimeout(watchdog); logger.info?.('飞书长连接已恢复'); state = 'connected' } },
+            onError: () => fail(),
           });
-          Promise.resolve(ws.start({ eventDispatcher: dispatcher })).catch(fail);
+          armWatchdog()
+          Promise.resolve(ws.start({ eventDispatcher: dispatcher })).catch(() => fail());
         } catch { fail(); }
       });
     },

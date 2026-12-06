@@ -1,7 +1,7 @@
 // A private, verified grant is the sole source of authority. Never fall back
 // to the CLI's current account if a user disables or revokes their binding.
 export function supervise({ load, start, sessions, interval = 1000, report = () => {} }) {
-  let running, stopped = false
+  let running, stopped = false, failures = 0, announced
   const current = () => { try { return load() } catch { return null } }
   function matches(a,b) {
     return !!a && !!b && a.revision === b.revision && a.openId === b.openId && a.appId === b.appId && a.appSecret === b.appSecret
@@ -14,11 +14,22 @@ export function supervise({ load, start, sessions, interval = 1000, report = () 
     if (stopped) return
     const binding = current()
     if (running && matches(binding,running.binding)) {
-      if (running.handle?.status?.() !== 'failed' || Date.now() < running.retryAfter) return
-    }
+      const status = running.handle?.status?.()
+      if (status === 'connected') failures = 0
+      if (status !== 'failed' || Date.now() < running.retryAfter) return
+      failures += 1
+    } else failures = 0
     stopCurrent()
-    if (!binding) return
-    const attempt = running = {binding, retryAfter:Date.now()+60000}
+    // An absent binding is the normal disabled state; say so once, so a
+    // silent "not online" after a restart is distinguishable in the log.
+    if (!binding) {
+      if (announced !== 'none') { announced = 'none'; report('未找到飞书会话绑定，长连接未启动；请在设置页扫码绑定或复用登录绑定。') }
+      return
+    }
+    announced = 'bound'
+    // Retries double from 2 s up to a minute: a handshake that stalls right
+    // after a restart is retried quickly without hammering bad credentials.
+    const attempt = running = {binding, retryAfter:Date.now()+Math.min(60000, 2000 * 2 ** Math.min(failures, 5))}
     try {
       attempt.handle = start({ sessions, binding, isCurrent: () => running === attempt && !stopped && matches(current(),binding) })
     } catch {

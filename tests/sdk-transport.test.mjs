@@ -158,3 +158,45 @@ test('stop aborts outstanding HTTP and closes in-flight handshakes; immediate st
   assert.equal(h.tokenCalls[0].signal.aborted, true); assert.equal(h.closes, 1);
   handshake.resolve(); token.resolve(); await tick(); assert.deepEqual(h.replies, []);
 });
+
+// The SDK retries a failed first handshake silently every 120 s. The bridge
+// must not sit in "starting" that long: Feishu reports "app not online".
+function silentSetup(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const infos = [], warnings = [];
+  const sdk = { ...Lark, WSClient: class { constructor(o) { this.opts = o } start() { return new Promise(() => {}) } close() { this.closes = (this.closes ?? 0) + 1 } },
+    defaultHttpInstance: { async request() { return { tenant_access_token: 't', expire: 7200 } } } };
+  const spawn = () => {
+    let client;
+    const bridge = startBoundBridge({ binding: { appId, appSecret: 'fixture-secret', openId: user }, isCurrent: () => true,
+      sessions: { list: async () => [], ask() {} }, logger: { warn: m => warnings.push(m), info: m => infos.push(m) } },
+      { sdk: { ...sdk, WSClient: class extends sdk.WSClient { constructor(o) { super(o); client = this } } } });
+    t.after(() => bridge.stop());
+    return { bridge, infos, warnings, get callbacks() { return client.opts }, get closes() { return client.closes ?? 0 } };
+  }
+  return { spawn, infos, warnings };
+}
+
+test('a handshake that never completes fails after the 20 s watchdog with a visible reason', async t => {
+  const h = silentSetup(t).spawn(); await tick();
+  assert.equal(h.bridge.status(), 'starting');
+  t.mock.timers.tick(19999); assert.equal(h.bridge.status(), 'starting'); assert.deepEqual(h.warnings, []);
+  t.mock.timers.tick(1);
+  assert.equal(h.bridge.status(), 'failed'); assert.equal(h.closes, 1); assert.deepEqual(h.warnings, ['飞书长连接 20 秒内未建立，正在重新连接']);
+})
+
+test('connection state is logged and a reconnect that stalls is cut short; stop cancels the watchdog', async t => {
+  const { spawn, infos, warnings } = silentSetup(t);
+  const h = spawn(); await tick();
+  h.callbacks.onReady(); assert.equal(h.bridge.status(), 'connected'); assert.deepEqual(infos, ['飞书长连接已建立'])
+  h.callbacks.onReady(); assert.deepEqual(infos, ['飞书长连接已建立']) // no duplicate line on a repeated ready
+  t.mock.timers.tick(60000); assert.equal(h.bridge.status(), 'connected'); assert.deepEqual(warnings, [])
+  h.callbacks.onReconnecting(); assert.equal(h.bridge.status(), 'reconnecting'); assert.deepEqual(warnings, ['飞书长连接断开，正在重连'])
+  h.callbacks.onReconnected(); assert.equal(h.bridge.status(), 'connected'); assert.equal(infos.at(-1), '飞书长连接已恢复')
+  t.mock.timers.tick(60000); assert.equal(h.bridge.status(), 'connected')
+  h.callbacks.onReconnecting(); t.mock.timers.tick(20000)
+  assert.equal(h.bridge.status(), 'failed'); assert.match(warnings.at(-1), /20 秒内未建立/)
+  const before = warnings.length;
+  const stopped = spawn(); await tick(); stopped.bridge.stop()
+  t.mock.timers.tick(60000); assert.equal(warnings.length, before); assert.equal(stopped.bridge.status(), 'stopped')
+})
