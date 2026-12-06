@@ -4,16 +4,28 @@ import { EventEmitter } from 'node:events'
 import { createSessions } from '../session.mjs'
 
 function fixture(extra = {}) {
-  const bus = new EventEmitter(), sent = [], teardown = []
-  const agent = { id: 'main', session: {header: {}}, followup: m => sent.push(m) }
+  const bus = new EventEmitter(), sent = [], queued = [], teardown = []
+  const agent = { id: 'main', session: {header: {}}, followup: m => queued.push(m), steer: m => sent.push(m) }
   const agents = [agent, {id:'sub',session:{header:{origin:'subagent'}}}, {id:'hidden',session:{header:{delegationDepth:1}}}, {id:'archived',session:{header:{}}}]
   const sessions = createSessions({agents: {list: () => agents, get: id => agents.find(a => a.id === id)}, sessionTitle:{get: () => ({title:'演示'})}, workspaceRegistry:{archivedSessionIds:['archived']}, effect: fn => teardown.push(fn()), on: (name, fn) => { bus.on(name,fn); return () => bus.off(name,fn) }, ...extra})
   const ev = (type, data, session = agent.session) => bus.emit('session/event', session, {type, data})
   const claim = (message, turn) => bus.emit('agent/inbox/claimed', {agent, message, turn})
   const answer = (turn,text,session) => ev('assistant/message',{turn,message:{content:[{type:'reasoning',text:'private'}, {type:'text',text}]}},session)
   const end = (turn,kind='completed') => ev('turn/end',{turn,reason:{kind}})
-  return {bus, sent, agent, sessions, ev, claim, answer, end, close: () => teardown.forEach(fn=>fn())}
+  return {bus, sent, queued, agent, sessions, ev, claim, answer, end, close: () => teardown.forEach(fn=>fn())}
 }
+
+test('Feishu input steers into the nearest step of a running turn instead of queuing a separate turn', async () => {
+  const {sessions,sent,queued,ev,claim,answer,end} = fixture()
+  const result = sessions.ask('main','运行中追加')
+  assert.equal(sent.length,1); assert.equal(queued.length,0)
+  // Same turn, before our claim: neither the web prompt nor earlier assistant text is ours.
+  ev('user/message',{id:'web',source:{kind:'user'},content:[]}); answer(5,'earlier web text')
+  ev('step/start',{turn:5,step:3}); ev('assistant/message',{turn:5,message:{content:[{type:'text',text:'tool output pending'},{type:'tool-call'}]}})
+  claim(sent[0],5); ev('user/message',sent[0]); ev('step/start',{turn:5,step:4})
+  answer(5,'继续处理'); ev('step/start',{turn:5,step:5}); answer(5,'最终回复'); end(5)
+  assert.equal(await result,'最终回复'); assert.equal(queued.length,0)
+})
 
 test('lists only live non-archived main sessions and rechecks exact id on send', async () => {
   const {sessions, sent} = fixture()

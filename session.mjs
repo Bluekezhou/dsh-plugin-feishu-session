@@ -134,11 +134,13 @@ export function createSessions(ctx) {
               else resolve(reply)
             }
           })
-          // Exactly one next-turn message is claimed per new turn. Never steer
-          // into an already-running turn or use whenIdle() as a reply receipt.
+          // Steering lands at the nearest step boundary: a running turn admits
+          // the message mid-turn, an idle agent opens a turn for it. Plain
+          // inject() never wakes the driver, so an idle or aborting agent would
+          // strand the message. Never use whenIdle() as a reply receipt.
           outboundIds.set(message.id, agent.session)
           cleanup.push(() => outboundIds.delete(message.id))
-          agent.followup(message)
+          agent.steer(message)
         })
       } finally {
         for (const dispose of cleanup.reverse()) dispose()

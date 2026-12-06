@@ -7,7 +7,7 @@ import { createSessions } from '../session.mjs';
 
 function setup(t) {
   const bus = new EventEmitter(), asks = [], receipts = [], replies = [], cleanup = [];
-  const agents = ['one','two'].map(id => ({ id, session: { id, header: {} }, followup(message) { asks.push({ agent: this, message }); } }));
+  const agents = ['one','two'].map(id => ({ id, session: { id, header: {} }, steer(message) { asks.push({ agent: this, message }); } }));
   const sessions = createSessions({ agents:{get:id=>agents.find(a=>a.id===id),list:()=>agents}, workspaceRegistry:{archivedSessionIds:[]}, sessionTitle:{get:()=>null},
     effect:f=>cleanup.push(f()), on:(event,f)=>{bus.on(event,f);return ()=>bus.off(event,f);} });
   let receive, current=true, serial=0;
