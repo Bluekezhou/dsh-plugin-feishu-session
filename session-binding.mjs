@@ -6,7 +6,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join,resolve } from 'node:path';
 export const sessionDir = () => resolve(process.env.DSH_FEISHU_SESSION_DIR || join(process.env.DSH_PROFILE_DIR || join(homedir(),'.dsh'),'feishu-session'));
-const remoteDir = () => resolve(process.env.DSH_VPN_LOGIN_DIR || join(homedir(),'.dsh','vpn-login'));
+const remoteDir = () => resolve(process.env.DSH_REMOTE_ACCESS_DIR || process.env.DSH_VPN_LOGIN_DIR || join(homedir(),'.dsh','remote-access'));
 const validStat = st => !(st.mode & 0o077) && (!process.getuid || st.uid===process.getuid());
 const safeDir = dir => {const s=lstatSync(dir); if(!s.isDirectory() || !validStat(s))throw Error('insecure_state_directory');};
 const valid = c => c && typeof c.appId==='string' && /^cli_[\w-]{1,64}$/.test(c.appId) && typeof c.appSecret==='string' && /^[\x21-\x7e]{1,512}$/.test(c.appSecret) && typeof c.openId==='string' && /^ou_[\w-]{1,64}$/.test(c.openId);
