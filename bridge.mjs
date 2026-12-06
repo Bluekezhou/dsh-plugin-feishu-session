@@ -234,8 +234,8 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
   function enqueue(msg) {
     if (!active() || pending.has(msg.id) || recent.has(msg.id)) return;
     if (pending.size >= 128) throw new Error('飞书：队列已满，请重试');
-    const routed = serialize(msg.user, () => route(msg)).catch(() => {
-      warn('飞书：菜单或会话操作失败'); return msg.replyTo ? { value: '读取会话失败，请稍后重试。' } : {};
+    const routed = serialize(msg.user, () => route(msg)).catch(error => {
+      warn(`飞书：菜单或会话操作失败：${String(error?.message ?? error).slice(0, 200)}`); return msg.replyTo ? { value: '读取会话失败，请稍后重试。' } : {};
     });
     const work = routed.then(async ({ value }) => {
       await reply(msg, await value);

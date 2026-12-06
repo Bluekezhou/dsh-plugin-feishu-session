@@ -32,6 +32,12 @@ async function imageContent(ctx, agent, parts, checkCurrent) {
   return parts.map(p => p.type === 'image' ? {type:'image',attachment:refs[i++]} : {type:'text',text:p.text})
 }
 
+// Persisted sessions that no Agent has loaded yet (every session but the
+// restored one after a DSH restart) change slowly, while the Session
+// controller listing reads storage; one result is shared across the cards
+// that poll every 5 seconds.
+const coldTtlMs = 15000, listTimeoutMs = 30000
+
 export function createSessions(ctx) {
   const pending = new Set(), receipts = new Map(), taskChannels = new Map()
   const outboundIds = new Map()
@@ -42,14 +48,52 @@ export function createSessions(ctx) {
     watchDisposals?.()
     receipts.clear()
     taskChannels.clear()
+    cold.items = undefined; cold.at = 0
     for (const stop of pending) stop()
   })
+  const archived = id => ctx.workspaceRegistry.archivedSessionIds.includes(id)
+  const liveRows = () => ctx.agents.list().filter(agent => isMain(agent) && !archived(agent.id))
+    .map(agent => ({ id: agent.id, title: ctx.sessionTitle.get(agent.session)?.title || agent.id }))
+  const cold = { items: undefined, at: 0, loading: undefined }
+  // The web sidebar lists persisted sessions the same way: header-only reads,
+  // titles from the projection cache, never activating an Agent.
+  async function coldItems() {
+    const controller = ctx.get?.('sessionController')
+    if (typeof controller?.list !== 'function') return []
+    if (cold.items && Date.now() - cold.at < coldTtlMs) return cold.items
+    cold.loading ??= (async () => {
+      // SessionController.list answers { items } (its Remote wire value).
+      const { items } = await controller.list({}, AbortSignal.timeout(listTimeoutMs))
+      cold.items = items
+      cold.at = Date.now()
+      return items
+    })().finally(() => { cold.loading = undefined })
+    return cold.loading
+  }
+  // A session without a live Agent is opened exactly as the web sidebar opens
+  // it: the Session controller resumes it with its recorded agent preset and
+  // model selection, deduplicating concurrent resumes.
+  async function resume(id, isCurrent) {
+    const controller = ctx.get?.('sessionController')
+    if (closed || archived(id) || isCurrent() !== true || typeof controller?.resolveAgent !== 'function') return undefined
+    const result = await controller.resolveAgent(id)
+    if (!('error' in result)) return result.agent
+    ctx.logger?.warn?.(`[dsh-feishu-session] 无法打开会话 ${id}：${result.error.message}`)
+    return undefined
+  }
   return {
     isFeishuMessage(session, id) { return outboundIds.get(id) === session },
-    list() {
-      const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
-      return ctx.agents.list().filter(agent => isMain(agent) && !archived.has(agent.id))
-        .map(agent => ({ id: agent.id, title: ctx.sessionTitle.get(agent.session)?.title || agent.id }))
+    // Most recently active first, as in the web sidebar; live sessions keep
+    // their position but always carry their current title.
+    async list() {
+      const rows = new Map()
+      for (const item of await coldItems()) {
+        // Archiving hides a persisted row at once, even from a cached listing.
+        if (!(item.agentAvailable || item.cwd !== undefined) || item.origin === 'subagent' || archived(item.sessionId)) continue
+        rows.set(item.sessionId, { id: item.sessionId, title: item.projections?.values.title || (item.blank ? '新会话' : item.sessionId) })
+      }
+      for (const row of liveRows()) rows.set(row.id, row)
+      return [...rows.values()]
     },
     get imageLimits() { return ctx.attachments?.imageLimits },
     inboundChannel(session,id) {
@@ -74,7 +118,10 @@ export function createSessions(ctx) {
     },
     askInbound(id, input, current, reply, epoch, task) { return this.ask(id, input, current, reply, epoch, task) },
     async ask(id, input, isCurrent = () => true, replyReceipt, epoch, task) {
-      const agent = ctx.agents.get(id)
+      // A live agent keeps the synchronous steer below; only an unloaded
+      // session (every session but the restored one after a restart) awaits.
+      let agent = ctx.agents.get(id)
+      if (!agent) agent = await resume(id, isCurrent)
       const checkCurrent = () => {
         if (closed || disposed.has(agent) || !isMain(agent) || ctx.agents.get(id) !== agent || ctx.workspaceRegistry.archivedSessionIds.includes(id) || isCurrent() !== true) {
           throw rejected('SESSION_UNAVAILABLE','会话不可用或飞书绑定已失效。')
