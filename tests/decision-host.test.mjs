@@ -90,3 +90,13 @@ test('continued calls use native RPC, are session-scoped, re-offer after discard
   ctx.userQuestions.answer=()=>{throw Object.assign(Error(),{code:'REPLY_QUEUED'})}; assert.equal(host.submit('root',retry,answer),false)
   active.length=0; assert.equal(host.submit('root',retry,answer),false)
 })
+
+test('fallback watchdog exists only while waiting without a web provider',async t=>{
+  const start=t.mock.method(globalThis,'setInterval'), stop=t.mock.method(globalThis,'clearInterval')
+  const {host,ask}=fixture(t)
+  assert.equal(start.mock.callCount(),0)
+  const wait=ask('approval/request',{toolName:'test'},()=> 'unavailable'); await Promise.resolve()
+  assert.equal(start.mock.callCount(),1)
+  assert.equal(host.submit('root',host.list('root')[0],'rejected'),true)
+  assert.equal(await wait,'rejected');assert.equal(stop.mock.callCount(),1)
+})

@@ -32,7 +32,15 @@ export function createDecisionHost(ctx, { maxWaitMs = 15 * 60_000 } = {}) {
     if (!live) calls.set(session, live = new Map())
     live.set(data.callId, { name:data.name, text:data.arguments })
   }, { global:true })
-  let closed = false
+  let closed = false, reconcileTimer
+  const fallbacks = new Set()
+  // Only prompts that have lost their browser answerer need this watchdog.
+  function watch(entry) {
+    fallbacks.add(entry)
+    if (reconcileTimer) return
+    reconcileTimer = setInterval(() => { for (const e of fallbacks) e.reconcile() }, 1000)
+    reconcileTimer.unref?.()
+  }
   function eligible(agent) {
     return !!agent?.session?.header && ctx.agents.get(agent.id) === agent && agent.session.header.origin !== 'subagent' && !(agent.session.header.delegationDepth > 0) && !ctx.workspaceRegistry.archivedSessionIds.includes(agent.id)
   }
@@ -66,6 +74,7 @@ export function createDecisionHost(ctx, { maxWaitMs = 15 * 60_000 } = {}) {
     const result = new Promise((yes, no) => { resolve = yes; reject = no })
     function finish(value, error = false, cancelWeb = false) {
       if (!pending.delete(item.id)) return false
+      if (fallbacks.delete(entry) && !fallbacks.size) { clearInterval(reconcileTimer); reconcileTimer = undefined }
       clearTimeout(timer); branch.parent?.removeEventListener('abort', cancel)
       if (cancelWeb) branch.controller.abort(aborted())
       if (error) reject(value); else resolve(value)
@@ -84,6 +93,7 @@ export function createDecisionHost(ctx, { maxWaitMs = 15 * 60_000 } = {}) {
       const absent = kind === 'approval' ? !error && value === 'unavailable' : error && value?.code === 'NO_PROVIDER'
       if (!absent || !observed(agent) || !canRenderDecision(item)) { finish(value, error); return }
       fallback = [value, error]
+      watch(entry)
       timer = setTimeout(() => finish(value, error), maxWaitMs); timer.unref?.()
     }
     web.then(v => webDone(v, false), e => webDone(e, true))
@@ -107,8 +117,7 @@ export function createDecisionHost(ctx, { maxWaitMs = 15 * 60_000 } = {}) {
   ctx.on('agent/disposed', ({agent}) => { for (const e of pending.values()) if (e.agent === agent) e.cancel() }, {global:true})
   ctx.sessionProjections.onChanged((_session, key) => { if (key === 'userQuestions') notify() })
   ctx.effect(() => {
-    const timer = setInterval(() => { for (const e of pending.values()) e.reconcile() }, 1000); timer.unref()
-    return () => { closed = true; clearInterval(timer); observers.clear(); for (const e of pending.values()) e.detach() }
+    return () => { closed = true; clearInterval(reconcileTimer); observers.clear(); for (const e of pending.values()) e.detach() }
   })
   return {
     subscribe(changed, active = () => false) {

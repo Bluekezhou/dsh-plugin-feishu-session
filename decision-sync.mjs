@@ -4,7 +4,7 @@ import { renderDecision, renderClosed, parseDecision } from './decision-cards.mj
 // Only the verified p2p chat's explicit selection can acquire a writable card.
 // This cache tracks delivery receipts, not answers: DSH owns the pending request.
 export function createDecisionSync({ sessions, transport, chosen, privateChats, active, serialize, warn }) {
-  const host = sessions.decisions, records = new Map(), queued = new Set();
+  const host = sessions.decisions, records = new Map(), jobs = new Map();
   let stopped = false;
   const live = () => !stopped && active();
   const keyOf = item => JSON.stringify([item.kind, item.id]);
@@ -12,8 +12,13 @@ export function createDecisionSync({ sessions, transport, chosen, privateChats, 
   async function reconcile(chat, user) {
     if (!live() || privateChats.get(chat) !== user) return;
     const session = chosen.get(chat);
-    const row = session && (await sessions.list()).find(x => x.id === session);
-    if (!live() || chosen.get(chat) !== session) return;
+    // Reading the selected live agent is cheap. Listing sessions also touches
+    // persisted history, so do it only to verify a still-pending delivery.
+    const current = session ? host.list(session) : [];
+    const delivered = [...records.values()].filter(r => r.chat === chat);
+    if (current.length === delivered.length && delivered.every(r => valid(r) && r.receipt && current.some(item => keyOf(item) === r.key))) return;
+    const row = current.length && (await sessions.list()).find(x => x.id === session);
+    if (!live() || privateChats.get(chat) !== user || chosen.get(chat) !== session) return;
     const items = new Map((row ? host.list(session) : []).map(item => [keyOf(item),item]));
     for (const [token,r] of records) {
       if (r.chat !== chat) continue;
@@ -31,7 +36,7 @@ export function createDecisionSync({ sessions, transport, chosen, privateChats, 
       records.delete(token);
     }
     for (const [key,item] of items) {
-      if (!live() || chosen.get(chat) !== session) return;
+      if (!live() || privateChats.get(chat) !== user || chosen.get(chat) !== session) return;
       let r = [...records.values()].find(x => x.chat === chat && x.session === session && x.key === key && !x.closed);
       if (!r) {
         r = {token:randomUUID(),key,item,session,user,chat,label:row.title || row.id,expires:Infinity};
@@ -50,23 +55,45 @@ export function createDecisionSync({ sessions, transport, chosen, privateChats, 
       }
     }
   }
-  function refresh() {
-    for (const [chat,user] of privateChats) {
-      if (!live() || queued.has(chat)) continue;
-      queued.add(chat);
-      void serialize(user,() => reconcile(chat,user)).catch(() => {
-        if (live()) warn('飞书：待办同步失败');
-      }).finally(() => queued.delete(chat));
+  const hasCards = chat => [...records.values()].some(r => r.chat === chat);
+  function wake(chat, event = true) {
+    const user = privateChats.get(chat);
+    const job = jobs.get(chat) ?? {delay:0};
+    clearTimeout(job.timer);
+    if (!user || !live() || (!chosen.has(chat) && !hasCards(chat))) {
+      if (!job.running) jobs.delete(chat);
+      return;
     }
+    jobs.set(chat,job);
+    if (event) job.delay = 0;
+    // Collapse a burst to one follow-up without losing notifications received
+    // while a slow list, card send or close is still in progress.
+    if (job.running) { job.again = true; return; }
+    job.running = true;
+    void serialize(user,() => reconcile(chat,user)).catch(() => {
+      if (live()) warn('飞书：待办同步失败');
+    }).finally(() => {
+      job.running = false;
+      if (!live()) { jobs.delete(chat); return; }
+      if (job.again) { job.again = false; wake(chat); return; }
+      const cards = hasCards(chat);
+      if (!cards && !chosen.has(chat)) { jobs.delete(chat); return; }
+      job.delay = cards ? 3000 : Math.min(60000, (job.delay || 1500)*2);
+      job.timer = setTimeout(() => wake(chat,false),job.delay);
+      job.timer.unref?.();
+    });
+  }
+  function refresh() {
+    for (const chat of privateChats.keys()) wake(chat);
   }
   const off = host.subscribe?.(refresh, id => live() && [...chosen].some(([chat, selected]) => selected === id && privateChats.has(chat)));
-  const timer = setInterval(refresh,3000); timer.unref();
+  refresh();
   return {
     selectionChanged(chat) {
       // A→B→A can be queued before the next delivery pass. Invalidate A's
       // old tokens at the committed switch, not when network writes complete.
       for (const r of records.values()) if (r.chat === chat && r.session !== chosen.get(chat)) r.closed = true;
-      refresh();
+      wake(chat);
     },
     async act(msg) {
       const r = records.get(msg.token);
@@ -80,9 +107,9 @@ export function createDecisionSync({ sessions, transport, chosen, privateChats, 
       const won = host.submit(r.session,r.item,answer);
       r.closed = true;
       r.outcome = won ? 'submitted' : 'stale';
-      refresh();
+      wake(msg.chat);
       if (!won) return '该请求已处理或失效，无需重复提交。';
     },
-    stop() { stopped = true; off?.(); clearInterval(timer); records.clear(); }
+    stop() { stopped = true; off?.(); for (const job of jobs.values()) clearTimeout(job.timer); jobs.clear(); records.clear(); }
   };
 }

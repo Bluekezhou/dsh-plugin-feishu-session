@@ -121,7 +121,10 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
       }
     } catch { warn('飞书：读取已保存的会话选择失败'); }
     finally { restoring = false; }
-    for (const [chat, session] of chosen) progress?.select(chat, privateChats.get(chat), session);
+    for (const [chat, session] of chosen) {
+      decisions?.selectionChanged(chat);
+      progress?.select(chat, privateChats.get(chat), session);
+    }
   }
 
   // npm's lark-cli may wrap the native binary in a Node process; stop both.
