@@ -1,5 +1,9 @@
 # 更新记录
 
+## 0.2.4 · 2026-12-12
+
+- 修复 DSH 重启后飞书私聊与所选会话的绑定丢失、需要重新点选：每个私聊当前选中的会话写入 `~/.dsh/feishu-session/selections.json`（0600，原子替换），重启后自动恢复并继续转发到原会话，进度卡同步恢复跟踪。记录只对同一应用与绑定人有效，换绑或改用其他账号不会继承；所选会话被归档或删除时照常清除。
+
 ## 0.2.3 · 2026-12-06
 
 - 共享契约 `session-binding.mjs`：复用远程登录绑定时默认从 `~/.dsh/remote-access` 读取（随 dsh-plugin-remote-access 0.4.0 的状态目录迁移），`DSH_REMOTE_ACCESS_DIR` 优先，旧的 `DSH_VPN_LOGIN_DIR` 仍作别名；与 remote-access 内的那份保持逐字节一致。

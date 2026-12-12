@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import { setImmediate as next } from 'node:timers/promises';
 import { startBridge } from '../bridge.mjs';
 
-function harness(t, overrides = {}) {
+function harness(t, { selections, ...overrides } = {}) {
   const children = [], replies = [], warnings = [], asks = [];
   const sessions = {
     list: () => [{ id: 's-a', title: '工作' }, { id: 's-b' }],
@@ -25,7 +25,7 @@ function harness(t, overrides = {}) {
     } else assert.deepEqual(args, ['event', '+subscribe', '--event-types', 'im.message.receive_v1,card.action.trigger', '--as', 'bot', '--quiet']);
     return p;
   }
-  const bridge = startBridge({ sessions, allowedOpenId: 'ou_me', logger: { warn: msg => warnings.push(msg) } }, { spawn });
+  const bridge = startBridge({ sessions, allowedOpenId: 'ou_me', logger: { warn: msg => warnings.push(msg) }, selections }, { spawn });
   t.after(() => bridge.stop());
   function send(id, text, options = {}) {
     const { chat = 'oc_a', openId = 'ou_me', type = 'text', chatType = 'p2p', senderType = 'user' } = options;
@@ -109,4 +109,17 @@ test('stop kills subscriber, skips queued asks and suppresses late replies', asy
   h.bridge.stop(); h.bridge.stop(); finish('late'); await next();
   assert.deepEqual(calls, ['one']); assert.deepEqual(h.replies.map(r => r.id), ['intro', 'card_select']);
   assert.equal(h.children[0].killed, true);
+});
+
+test('a chat keeps its selected session across a bridge restart (DSH restart)', async t => {
+  let saved = [];
+  const selections = { load: () => saved, save: list => { saved = list; } };
+  const first = harness(t, { selections });
+  await first.select(1);
+  assert.deepEqual(saved, [{ chat: 'oc_a', user: 'ou_me', session: 's-b' }]);
+  first.bridge.stop();
+  assert.deepEqual(saved, [{ chat: 'oc_a', user: 'ou_me', session: 's-b' }], 'stopping does not erase the selection');
+  const second = harness(t, { selections });
+  second.send('after', 'hello'); await next(); await next();
+  assert.deepEqual(second.asks, [['s-b', 'hello']]);
 });

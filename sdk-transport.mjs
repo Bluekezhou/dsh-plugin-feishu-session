@@ -66,7 +66,7 @@ export function createMessageWriter(currentClient) {
 const handshakeTimeoutMs = 15000, connectWatchdogMs = 20000;
 
 /** A private SDK client, WebSocket, abort signal, and in-memory token cache per binding. */
-export function startBoundBridge({ sessions, binding, isCurrent, logger = console }, { sdk = Lark } = {}) {
+export function startBoundBridge({ sessions, binding, isCurrent, logger = console, selections }, { sdk = Lark } = {}) {
   const { appId, appSecret, openId } = binding ?? {};
   if (typeof appId !== 'string' || !/^cli_[\w-]{1,64}$/.test(appId) ||
       typeof appSecret !== 'string' || !appSecret.trim() || typeof isCurrent !== 'function') throw new TypeError('飞书绑定参数无效');
@@ -131,7 +131,7 @@ export function startBoundBridge({ sessions, binding, isCurrent, logger = consol
     },
     stop,
   };
-  const bridge = startBridge({ sessions, allowedOpenId: openId, isCurrent: active, logger }, { transport });
+  const bridge = startBridge({ sessions, allowedOpenId: openId, isCurrent: active, logger, selections }, { transport });
   // Consumers can send plain text only to the verified owner. No credentials,
   // arbitrary recipient, general SDK handle, or raw SDK error crosses the boundary.
   async function sendOwnerText(text, uuid) {

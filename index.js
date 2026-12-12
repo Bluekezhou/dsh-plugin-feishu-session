@@ -1,6 +1,7 @@
 import { createSessions } from './session.mjs'
 import { mountSessionAdmin } from './session-admin.mjs'
-import { resolveSessionBinding } from './session-binding.mjs'
+import { resolveSessionBinding, sessionDir } from './session-binding.mjs'
+import { createSelectionStore } from './selection-store.mjs'
 import { startBoundBridge } from './sdk-transport.mjs'
 import { supervise } from './supervisor.mjs'
 import { createPermissionHost } from './permission-host.mjs'
@@ -15,7 +16,7 @@ export function apply(ctx) {
   sessions.progress = createProgressHost(ctx, sessions.isFeishuMessage)
   sessions.permissions = createPermissionHost(ctx)
   ctx.effect(() => {
-    const supervisor = supervise({load: resolveSessionBinding, start: startBoundBridge, sessions, report: message => console.warn('[dsh-feishu-session]', message)})
+    const supervisor = supervise({load: resolveSessionBinding, start: args => startBoundBridge({...args, selections: createSelectionStore(sessionDir(), args.binding)}), sessions, report: message => console.warn('[dsh-feishu-session]', message)})
     ctx.provide('feishuInboundReceipts', { reply: sessions.replyToInbound, channelOf: sessions.inboundChannel, task: sessions.taskToInbound })
     ctx.provide('feishuOwnerMessenger', {sendOwnerText: supervisor.sendOwnerText})
     return () => supervisor.stop()

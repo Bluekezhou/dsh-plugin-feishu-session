@@ -64,7 +64,7 @@ function* chunks(text) {
 /** sessions.list(): Promise<{id:string,title?:string}[]>; sessions.ask(id,text): Promise<string>. */
 export { startBoundBridge } from './sdk-transport.mjs';
 
-export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', logger = console, isCurrent = () => true }, { spawn = nodeSpawn, transport } = {}) {
+export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', logger = console, isCurrent = () => true, selections }, { spawn = nodeSpawn, transport } = {}) {
   const allowed = new Set((Array.isArray(allowedOpenId) ? allowedOpenId : [allowedOpenId])
     .filter(id => typeof id === 'string' && /^ou_[\w-]+$/.test(id)));
   if (!allowed.size) throw new TypeError('allowedOpenId 需要有效的 ou_ 开头的 open_id');
@@ -72,9 +72,19 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
   // Identity changes even on A → B → A. Live cards and legacy menus both
   // mutate this map, including archive removal and failed-card rollback.
   const epochs = new Map();
+  // Selections survive a DSH restart: every change to a chat's chosen session
+  // or owner is written through to the binding's selection store.
+  let restoring = false, saveFailed = false;
+  function persist() {
+    if (restoring || !selections || !active()) return;
+    try {
+      selections.save([...chosen].filter(([chat]) => privateChats.has(chat)).map(([chat, session]) => ({ chat, user: privateChats.get(chat), session })));
+      saveFailed = false;
+    } catch { if (!saveFailed) warn('飞书：保存会话选择失败，DSH 重启后需重新选择'); saveFailed = true; }
+  }
   const chosen = new class extends Map {
-    set(chat,id) { if (this.get(chat) !== id) epochs.set(chat, Symbol()); return super.set(chat,id); }
-    delete(chat) { epochs.delete(chat); return super.delete(chat); }
+    set(chat,id) { const changed = this.get(chat) !== id; if (changed) epochs.set(chat, Symbol()); super.set(chat,id); if (changed) persist(); return this; }
+    delete(chat) { epochs.delete(chat); const had = super.delete(chat); if (had) persist(); return had; }
   }(), menus = new Map(), routes = new Map(), asks = new Map();
   const pending = new Map(), recent = new Set(), children = new Set();
   const groups = process.platform !== 'win32';
@@ -92,13 +102,27 @@ export function startBridge({ sessions, allowedOpenId, larkCli = 'lark-cli', log
     void tail.then(()=>{ if (routes.get(chat) === tail) routes.delete(chat); });
     return next;
   }
-  const privateChats = new Map();
+  const privateChats = new class extends Map {
+    set(chat,user) { const changed = this.get(chat) !== user; super.set(chat,user); if (changed && chosen.has(chat)) persist(); return this; }
+  }();
   const live = typeof transport?.patch === 'function' ? createLiveCards({sessions,transport,chosen,active,serialize:(chat,fn)=>serialize(privateChats.get(chat) || chat,fn),warn}) : null;
 
   const tasks = transport?.patchReceipt && transport.replyReceipt ? createTaskCards(transport,warn) : null;
   const permissions = sessions.permissions && live && transport.sendCard ? createPermissionCards({host:sessions.permissions,transport,chosen,privateChats,active,serialize,warn}) : null;
   const progress = sessions.progress && live && transport.sendCard ? createProgressCards({host:sessions.progress,transport,active,warn,isSelected:(chat,id)=>chosen.get(chat)===id}) : null;
   const decisions = sessions.decisions && live && transport.sendCard ? createDecisionSync({sessions,transport,chosen,privateChats,active,serialize,warn}) : null;
+
+  if (selections) {
+    restoring = true;
+    try {
+      for (const { chat, user, session } of selections.load()) {
+        if (!allowed.has(user)) continue;
+        privateChats.set(chat, user); chosen.set(chat, session);
+      }
+    } catch { warn('飞书：读取已保存的会话选择失败'); }
+    finally { restoring = false; }
+    for (const [chat, session] of chosen) progress?.select(chat, privateChats.get(chat), session);
+  }
 
   // npm's lark-cli may wrap the native binary in a Node process; stop both.
   function kill(p, signal) {
