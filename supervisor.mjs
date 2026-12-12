@@ -23,7 +23,7 @@ export function supervise({ load, start, sessions, interval = 1000, report = () 
     // An absent binding is the normal disabled state; say so once, so a
     // silent "not online" after a restart is distinguishable in the log.
     if (!binding) {
-      if (announced !== 'none') { announced = 'none'; report('未找到飞书会话绑定，长连接未启动；请在设置页扫码绑定或复用登录绑定。') }
+      if (announced !== 'none') { announced = 'none'; report('未绑定飞书机器人，长连接未启动；请在 设置 → 飞书机器人 扫码绑定。') }
       return
     }
     announced = 'bound'

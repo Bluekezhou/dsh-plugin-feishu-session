@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.3.0 · 2026-12-12
+
+- 机器人绑定改由新插件「DSH 飞书机器人」（`dsh-plugin-feishu-bot`）统一保管，凭据存入 DSH 凭据存储；本插件依赖它，不再保存或读取任何凭据，也不再读取远程登录的私有数据库。
+- 设置页只保留使用说明；扫码、复用、停用绑定的操作移至「设置 → 飞书机器人」。删除 `session-admin.mjs`、`session-binding.mjs`、`feishu-qr.mjs` 及路由 `/_vpn-admin/feishu-session`。
+- `feishuOwnerMessenger` 改由 DSH 飞书机器人提供（接口不变，走 REST，不依赖长连接）。
+- 升级时 DSH 飞书机器人自动导入原绑定，旧 `grant.json` 保留不动，`selections.json` 照常沿用。
+
 ## 0.2.4 · 2026-12-12
 
 - 修复 DSH 重启后飞书私聊与所选会话的绑定丢失、需要重新点选：每个私聊当前选中的会话写入 `~/.dsh/feishu-session/selections.json`（0600，原子替换），重启后自动恢复并继续转发到原会话，进度卡同步恢复跟踪。记录只对同一应用与绑定人有效，换绑或改用其他账号不会继承；所选会话被归档或删除时照常清除。

@@ -26,7 +26,7 @@ test('an absent binding starts nothing and is reported once, a binding that appe
   let stored = null, starts = 0; const reports = []
   const s = supervise({load:()=>stored,start(){starts++;return {status:()=>'connected',stop(){}}},report:m=>reports.push(m)})
   try {
-    s.refresh(); s.refresh(); assert.equal(starts,0); assert.equal(reports.length,1); assert.match(reports[0],/未找到飞书会话绑定/)
+    s.refresh(); s.refresh(); assert.equal(starts,0); assert.equal(reports.length,1); assert.match(reports[0],/未绑定飞书机器人/)
     stored = {revision:'1',openId:'ou_A',appId:'cli_A',appSecret:'mock'}; s.refresh(); s.refresh(); assert.equal(starts,1)
     stored = null; s.refresh(); s.refresh(); assert.equal(starts,1); assert.equal(reports.length,2)
   } finally {s.stop()}
