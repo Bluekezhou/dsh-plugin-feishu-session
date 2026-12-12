@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "DSH Feishu sessions",
-    "description": "Requires the bot bound in Settings → Feishu bot (managed by the DSH Feishu bot plugin). Message the bot privately; with no session selected it shows a picker, and tapping a card selects or switches sessions. Long turns update a single progress card. Questions and permission requests of the selected session can be handled in Feishu or on the web; the first answer wins."
+    "title": "Feishu sessions",
+    "description": "Requires the bot bound in Settings → Feishu bot (managed by the Feishu bot plugin). Message the bot privately; with no session selected it shows a picker, and tapping a card selects or switches sessions. Long turns update a single progress card. Questions and permission requests of the selected session can be handled in Feishu or on the web; the first answer wins."
   }
 }
