@@ -49,7 +49,7 @@ export function createDecisionHost(ctx, { maxWaitMs = 15 * 60_000 } = {}) {
   }
   function notify() { for (const o of observers) { try { o.changed() } catch { /* presentation cannot affect native settlement */ } } }
 
-  // DSH 0.2.2-rc.5 / Cordis 4.1.0 waterfall continuations take NO arguments. Its dispatch
+  // Cordis waterfall continuations take NO arguments. Its dispatch
   // instrumentation receives the actual invocation argument array before listeners.
   // Give this one delivery a cancellable copy, without mutating the caller's
   // (possibly frozen) request or aborting its Turn. Without this seam we delegate.

@@ -3,7 +3,7 @@
   "version": "0.3.0",
   "private": true,
   "engines": {
-    "dsh": "0.2.2-rc.5"
+    "dsh": "0.3.0-rc.1"
   },
   "type": "module",
   "description": "Bind a private Feishu bot chat to DSH sessions, using the bot bound in DSH Feishu bot.",
